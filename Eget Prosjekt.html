@@ -1,0 +1,565 @@
+<!DOCTYPE html>
+<html lang="no">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AstroFury</title>
+<style>
+  body { margin: 0; min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; background: #101830; color: #fff; font-family: sans-serif; text-align: center; user-select: none; }
+  canvas { background: #1b2a52; border: 4px solid #4cc9f0; border-radius: 8px; width: auto; height: min(500px, 80vh); max-width: 95vw; touch-action: none; }
+  p { margin: 10px; max-width: 95vw; }
+</style>
+</head>
+<body>
+<canvas id="c" width="400" height="500"></canvas>
+<p>Flytt med ← → (eller A/D) eller musen. Raketten skyter automatisk. Treffer en meteor raketten mister du et liv! M = lyd av/på</p>
+<script src="voice-data.js"></script>
+<script>
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const W = 400, H = 500;
+// Skarp tegning: lerretets oppløsning = nøyaktig antall fysiske skjermpiksler det vises på (1:1, ingen skalering i nettleseren)
+let S = 2;
+function setupCanvas() {
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.max(W, Math.round(cv.clientWidth * dpr)), h = Math.round(w * H / W);
+  cv.width = w; cv.height = h;
+  S = w / W;
+  ctx.setTransform(S, 0, 0, S, 0, 0);
+}
+setupCanvas();
+window.addEventListener('resize', setupCanvas);
+window.addEventListener('load', setupCanvas);
+let alpha = 0;
+const snap = v => Math.round(v * S) / S;
+const ix = e => snap(e.px === undefined ? e.x : e.px + (e.x - e.px) * alpha);
+const iy = e => snap(e.py === undefined ? e.y : e.py + (e.y - e.py) * alpha);
+let best = Number(localStorage.getItem('skytingRekord')) || 0;
+let state = 'title', player, bullets = [], targets = [], score, lives, spawnTimer, cooldown;
+let streak, orb, power, frenzy, nextBonus, boss, bossSpawned, banner, maxLives;
+const STREAK_FRAMES = 1 * 60 * 60, POWER_FRAMES = 60 * 60, FRENZY_FRAMES = 10 * 60, BONUS_STEP = 500, BOSS_SCORE = 5000;
+const keys = {};
+
+// Lydeffekter med Web Audio (ingen lydfiler). M = lyd av/på
+let actx = null, muted = false;
+const lastPlayed = {};
+function initAudio() {
+  if (!actx) { const AC = window.AudioContext || window.webkitAudioContext; if (AC) actx = new AC(); }
+  if (actx && actx.state === 'suspended') actx.resume();
+  loadVoices();
+}
+function tone(freq, dur, wave = 'square', vol = 0.05, slideTo = null, delay = 0) {
+  if (muted || !actx) return;
+  const t0 = actx.currentTime + delay, o = actx.createOscillator(), g = actx.createGain();
+  o.type = wave; o.frequency.setValueAtTime(freq, t0);
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t0 + dur);
+  g.gain.setValueAtTime(vol, t0); g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  o.connect(g); g.connect(actx.destination); o.start(t0); o.stop(t0 + dur);
+}
+const VOICE_LINES = {
+  start: ['Greetings, pilot. Neural link established. All systems nominal. Let us begin.'],
+  hit: ['Impact detected. Hull integrity decreasing.', 'Shields compromised. Recommend evasive maneuvers.'],
+  orb: ['Energy core integrated. Weapons upgraded.'],
+  bonus: ['Overdrive engaged. Calculating optimal firepower.'],
+  boss: ['Warning. Massive hostile signature detected. Calculating probability of survival.'],
+  win: ['Hostile eliminated. Calculations confirm victory. Excellent work, pilot.'],
+  over: ['Critical failure. Neural link lost. Rebooting systems.'],
+  pop: ['Target eliminated.', 'Threat neutralized.', 'Trajectory calculated. Hostile destroyed.', 'Precision strike confirmed.']
+};
+// KI-stemme: innebygde klipp (voice-data.js, virker også fra file://) med ren, moderne lydbehandling (kompressor, tydelighet og et diskret digitalt etterklang-skimmer)
+const voiceBuf = {};
+let voiceEnd = 0, voiceSrc = null;
+function loadVoices() {
+  if (!actx || loadVoices.done || typeof VOICE_DATA === 'undefined') return;
+  loadVoices.done = true;
+  Object.keys(VOICE_LINES).forEach(k => VOICE_LINES[k].forEach((_, i) => {
+    const bin = atob(VOICE_DATA[k + i]), bytes = new Uint8Array(bin.length);
+    for (let j = 0; j < bin.length; j++) bytes[j] = bin.charCodeAt(j);
+    actx.decodeAudioData(bytes.buffer).then(buf => { (voiceBuf[k] = voiceBuf[k] || {})[i] = buf; }).catch(() => {});
+  }));
+}
+function robotVoice(buf, minor) {
+  if (!buf) return false;
+  if (minor && actx.currentTime < voiceEnd) return true;
+  if (voiceSrc) { try { voiceSrc.stop(); } catch (e) {} }
+  const t0 = actx.currentTime, src = actx.createBufferSource();
+  src.buffer = buf;
+  const hp = actx.createBiquadFilter(), air = actx.createBiquadFilter(), comp = actx.createDynamicsCompressor(), out = actx.createGain();
+  hp.type = 'highpass'; hp.frequency.value = 140;
+  air.type = 'peaking'; air.frequency.value = 3800; air.gain.value = 4; air.Q.value = 0.8;
+  comp.threshold.value = -22; comp.ratio.value = 3; out.gain.value = 1.5;
+  const delay = actx.createDelay(0.2), fb = actx.createGain(), wet = actx.createGain(), lp = actx.createBiquadFilter();
+  delay.delayTime.value = 0.085; fb.gain.value = 0.28; wet.gain.value = 0.16; lp.type = 'lowpass'; lp.frequency.value = 4500;
+  src.connect(hp); hp.connect(air); air.connect(comp); comp.connect(out);
+  comp.connect(delay); delay.connect(lp); lp.connect(fb); fb.connect(delay); lp.connect(wet); wet.connect(out);
+  out.connect(actx.destination);
+  src.start(t0);
+  voiceSrc = src; voiceEnd = t0 + buf.duration;
+  return true;
+}
+function speak(name, minor = false) {
+  if (muted) return;
+  const lines = VOICE_LINES[name], i = Math.floor(Math.random() * lines.length);
+  if (actx && robotVoice(voiceBuf[name] && voiceBuf[name][i], minor)) return;
+  if (!('speechSynthesis' in window)) return;
+  if (minor && speechSynthesis.speaking) return;
+  const u = new SpeechSynthesisUtterance(lines[i]);
+  u.pitch = 1; u.rate = 0.95; u.volume = 1;
+  const voices = speechSynthesis.getVoices();
+  u.voice = voices.find(v => /^en/i.test(v.lang) && /zira|aria|jenny|samantha|google uk english female|female/i.test(v.name)) || voices.find(v => /^en/i.test(v.lang)) || null;
+  speechSynthesis.cancel();
+  speechSynthesis.speak(u);
+}
+function sfx(name) {
+  const now = Date.now(), gap = { shoot: 90, pop: 50, bossHit: 90, hit: 1500 }[name] || 0;
+  if (now - (lastPlayed[name] || 0) < gap) return;
+  lastPlayed[name] = now;
+  if (VOICE_LINES[name]) speak(name, name === 'pop');
+  if (name === 'shoot') tone(880, 0.05, 'square', 0.012, 440);
+  else if (name === 'pop') tone(260, 0.12, 'sawtooth', 0.04, 70);
+  else if (name === 'hit') { tone(160, 0.45, 'sawtooth', 0.1, 40); tone(90, 0.45, 'square', 0.06, 30); }
+  else if (name === 'orb') [523, 659, 784, 1047].forEach((f, i) => tone(f, 0.12, 'triangle', 0.07, null, i * 0.07));
+  else if (name === 'bonus') [392, 523, 659, 784, 1047].forEach((f, i) => tone(f, 0.14, 'square', 0.05, null, i * 0.06));
+  else if (name === 'boss') [110, 90, 110, 90].forEach((f, i) => tone(f, 0.35, 'sawtooth', 0.09, f * 0.7, i * 0.4));
+  else if (name === 'bossHit') tone(140, 0.06, 'square', 0.03, 90);
+  else if (name === 'win') [523, 659, 784, 1047, 784, 1047, 1319].forEach((f, i) => tone(f, 0.18, 'square', 0.06, null, i * 0.12));
+  else if (name === 'over') [392, 330, 262, 196].forEach((f, i) => tone(f, 0.3, 'triangle', 0.08, null, i * 0.22));
+  else if (name === 'start') [330, 440, 660].forEach((f, i) => tone(f, 0.1, 'square', 0.05, null, i * 0.07));
+}
+
+// Teknobakgrunnsmusikk under bosskampen: kick, hi-hat, bass og arpeggio (150 BPM)
+let musicTimer = null, nextNoteTime = 0, musicStep = 0, noiseBuf = null;
+function hat(t, vol = 0.025, hp = 7000) {
+  if (muted || !actx) return;
+  if (!noiseBuf) {
+    noiseBuf = actx.createBuffer(1, actx.sampleRate * 0.05, actx.sampleRate);
+    const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  }
+  const s = actx.createBufferSource(), f = actx.createBiquadFilter(), g = actx.createGain();
+  s.buffer = noiseBuf; f.type = 'highpass'; f.frequency.value = hp;
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.04);
+  s.connect(f); f.connect(g); g.connect(actx.destination); s.start(t);
+}
+// Futuristisk tekno under vanlig spilling: myk pad, pulserende bass og dempet arpeggio
+const CYB_CHORDS = [[293.7, 349.2, 440], [233.1, 293.7, 349.2], [349.2, 440, 523.3], [261.6, 329.6, 392]];
+const ROOTS = [73.4, 58.3, 87.3, 65.4];
+const ACID = [0, -1, 0, 12, -1, 0, 3, -1, 0, -1, 7, 0, -1, 12, 10, -1];
+function ftone(freq, dur, wave, vol, cutoff, delay) {
+  if (muted || !actx) return;
+  const t0 = actx.currentTime + delay, o = actx.createOscillator(), f = actx.createBiquadFilter(), g = actx.createGain();
+  o.type = wave; o.frequency.value = freq; f.type = 'lowpass'; f.frequency.value = cutoff;
+  g.gain.setValueAtTime(vol, t0); g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  o.connect(f); f.connect(g); g.connect(actx.destination); o.start(t0); o.stop(t0 + dur);
+}
+let musicMode = 'calm';
+// Musikkbuss: kompressor + synkronisert ekko (punktert åttendedel ved 128 BPM) for en stor, moderne lyd
+let mBus = null, echoSend = null;
+function musicBus() {
+  if (!mBus) {
+    mBus = actx.createDynamicsCompressor(); mBus.threshold.value = -18; mBus.ratio.value = 4; mBus.connect(actx.destination);
+    const dl = actx.createDelay(1), fb = actx.createGain(), lp = actx.createBiquadFilter();
+    echoSend = actx.createGain(); echoSend.gain.value = 0.5;
+    dl.delayTime.value = 60 / 128 * 0.75; fb.gain.value = 0.42; lp.type = 'lowpass'; lp.frequency.value = 2800;
+    echoSend.connect(dl); dl.connect(lp); lp.connect(fb); fb.connect(dl); lp.connect(mBus);
+  }
+  return mBus;
+}
+// Acid-bass (TB-303-stil): sagtann med resonant filter som "knurrer" ned i hvert slag
+function acid(freq, dur, vol, delay, accent) {
+  if (muted || !actx) return;
+  const t0 = actx.currentTime + delay, o = actx.createOscillator(), f = actx.createBiquadFilter(), g = actx.createGain();
+  o.type = 'sawtooth'; o.frequency.value = freq; f.type = 'lowpass'; f.Q.value = 14;
+  f.frequency.setValueAtTime(accent ? 3400 : 1900, t0); f.frequency.exponentialRampToValueAtTime(240, t0 + dur);
+  g.gain.setValueAtTime(vol, t0); g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  o.connect(f); f.connect(g); g.connect(musicBus()); o.start(t0); o.stop(t0 + dur);
+}
+// Kort syntetisk pluck med ekko til arpeggioen
+function pluck(freq, vol, delay, cut) {
+  if (muted || !actx) return;
+  const t0 = actx.currentTime + delay, o = actx.createOscillator(), o2 = actx.createOscillator(), f = actx.createBiquadFilter(), g = actx.createGain();
+  o.type = 'square'; o2.type = 'sawtooth'; o.frequency.value = freq; o2.frequency.value = freq * 1.007;
+  f.type = 'lowpass'; f.Q.value = 6; f.frequency.setValueAtTime(cut, t0); f.frequency.exponentialRampToValueAtTime(500, t0 + 0.13);
+  g.gain.setValueAtTime(vol, t0); g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.16);
+  o.connect(f); o2.connect(f); f.connect(g); g.connect(musicBus()); g.connect(echoSend);
+  o.start(t0); o2.start(t0); o.stop(t0 + 0.17); o2.stop(t0 + 0.17);
+}
+// Bred, svevende pad som holder akkorden gjennom hele takten
+function pad(freq, dur, vol, delay) {
+  if (muted || !actx) return;
+  const t0 = actx.currentTime + delay, f = actx.createBiquadFilter(), g = actx.createGain();
+  f.type = 'lowpass'; f.frequency.setValueAtTime(400, t0); f.frequency.linearRampToValueAtTime(1600, t0 + dur * 0.8);
+  g.gain.setValueAtTime(0.0001, t0); g.gain.linearRampToValueAtTime(vol, t0 + dur * 0.4); g.gain.linearRampToValueAtTime(0.0001, t0 + dur);
+  f.connect(g); g.connect(musicBus());
+  [-9, 9].forEach(det => { const o = actx.createOscillator(); o.type = 'sawtooth'; o.frequency.value = freq; o.detune.value = det; o.connect(f); o.start(t0); o.stop(t0 + dur); });
+}
+// Klapp: kort støyburst gjennom båndpassfilter
+let clapBuf = null;
+function clap(t) {
+  if (muted || !actx) return;
+  if (!clapBuf) {
+    clapBuf = actx.createBuffer(1, actx.sampleRate * 0.18, actx.sampleRate);
+    const d = clapBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  }
+  const s = actx.createBufferSource(), f = actx.createBiquadFilter(), g = actx.createGain();
+  s.buffer = clapBuf; f.type = 'bandpass'; f.frequency.value = 1900; f.Q.value = 0.8;
+  g.gain.setValueAtTime(0.07, t); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.16);
+  s.connect(f); f.connect(g); g.connect(actx.destination); s.start(t);
+}
+// Metallisk klang: FM-syntese med uharmonisk modulator
+function metal(freq, dur, vol, delay) {
+  if (muted || !actx) return;
+  const t0 = actx.currentTime + delay, c = actx.createOscillator(), m = actx.createOscillator(), mg = actx.createGain(), g = actx.createGain();
+  c.type = 'sine'; c.frequency.value = freq; m.type = 'sine'; m.frequency.value = freq * 1.414;
+  mg.gain.setValueAtTime(freq * 3, t0); mg.gain.exponentialRampToValueAtTime(freq * 0.2, t0 + dur);
+  g.gain.setValueAtTime(vol, t0); g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  m.connect(mg); mg.connect(c.frequency); c.connect(g); g.connect(musicBus()); g.connect(echoSend);
+  c.start(t0); m.start(t0); c.stop(t0 + dur); m.stop(t0 + dur);
+}
+// Mørk metall til bosskampen: forvrengte powerakkorder, galopperende riff og dobbel kick (160 BPM)
+const RIFF = [0, -1, 0, 0, 0, -1, 0, 0, 0, -1, 0, 0, 1, -1, 6, -1];
+const BAR_SHIFT = [0, 0, 1, -2];
+let distCurve = null;
+function gtone(freq, dur, vol, delay) {
+  if (muted || !actx) return;
+  if (!distCurve) {
+    distCurve = new Float32Array(256);
+    for (let i = 0; i < 256; i++) { const x = i / 128 - 1; distCurve[i] = Math.tanh(x * 6); }
+  }
+  const t0 = actx.currentTime + delay, sh = actx.createWaveShaper(), f = actx.createBiquadFilter(), g = actx.createGain();
+  sh.curve = distCurve; f.type = 'lowpass'; f.frequency.value = 2600;
+  g.gain.setValueAtTime(vol, t0); g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  sh.connect(f); f.connect(g); g.connect(actx.destination);
+  [[1, -8], [1, 8], [1.5, 0]].forEach(([m, det]) => {
+    const o = actx.createOscillator(); o.type = 'sawtooth'; o.frequency.value = freq * m; o.detune.value = det;
+    o.connect(sh); o.start(t0); o.stop(t0 + dur);
+  });
+}
+function musicStepAt(step, t) {
+  const d = t - actx.currentTime, s = step % 16;
+  if (musicMode === 'boss') {
+    const bar = (step >> 4) % 4, n = RIFF[s];
+    if (s % 2 === 0) tone(130, 0.08, 'sine', 0.09, 40, d);
+    if (s === 4 || s === 12) hat(t, 0.07, 1200);
+    if (s === 0 && bar === 0) hat(t, 0.05, 3000);
+    if (n >= 0) gtone(164.8 * Math.pow(2, (n + BAR_SHIFT[bar]) / 12), n === 0 && s % 4 !== 0 ? 0.08 : 0.17, 0.045, d);
+    if (bar === 3 && s === 8) gtone(329.6, 0.4, 0.04, d);
+  } else {
+    // Teknisk, metallisk elektro (128 BPM): acid-bass, pluck-arpeggio med ekko, svevende pad, FM-klang, klapp og oppbygging før hver 4. takt
+    const bar = (step >> 4) % 4, root = ROOTS[bar], chord = CYB_CHORDS[bar], phrase = (step >> 6) % 2;
+    if (s % 4 === 0) { tone(150, 0.16, 'sine', 0.12, 40, d); tone(55, 0.2, 'sine', 0.06, 40, d); }
+    if (s === 4 || s === 12) clap(t);
+    if (s % 4 === 2) hat(t, 0.045, 6500);
+    else if (s % 2 === 1) hat(t, 0.012, 8000);
+    if (bar === 3 && s >= 12) { clap(t); hat(t, 0.03, 9000); }
+    const n = ACID[s];
+    if (n >= 0) acid(root * Math.pow(2, n / 12), 0.15, 0.05, d, s % 4 === 0 || s === 10);
+    if (s === 0) { pad(chord[0], 2.2, 0.012, d); pad(chord[2], 2.2, 0.01, d); }
+    pluck(chord[[0, 2, 1, 2, 0, 1, 2, 1, 0, 2, 1, 2, 2, 1, 0, 1][s]] * (phrase ? 4 : 2), 0.02, d, 2600 + 1800 * Math.sin(step / 20));
+    if (s === 0 || s === 10) metal(chord[2] * 2, 0.5, 0.045, d);
+    if (s === 6 || s === 14) metal(chord[0] * 4, 0.22, 0.03, d);
+  }
+}
+function startMusic(mode = 'calm') {
+  if (!actx) return;
+  if (musicTimer && musicMode === mode) return;
+  stopMusic(); musicMode = mode;
+  const bpm = mode === 'boss' ? 160 : 128;
+  nextNoteTime = actx.currentTime + 0.1; musicStep = 0;
+  musicTimer = setInterval(() => {
+    while (nextNoteTime < actx.currentTime + 0.15) { musicStepAt(musicStep, nextNoteTime); nextNoteTime += 60 / bpm / 4; musicStep++; }
+  }, 30);
+}
+function stopMusic() { clearInterval(musicTimer); musicTimer = null; }
+
+function newGame() {
+  player = { x: W / 2, y: H - 30, w: 36, h: 20, inv: 0 };
+  bullets = []; targets = [];
+  score = 0; lives = 3; spawnTimer = 0; cooldown = 0;
+  streak = 0; orb = null; power = 0; frenzy = 0; nextBonus = BONUS_STEP;
+  boss = null; bossSpawned = false; banner = 0; maxLives = 3;
+  state = 'play';
+}
+function shoot() {
+  if (state !== 'play') { initAudio(); newGame(); sfx('start'); startMusic('calm'); }
+}
+function fire() {
+  if (cooldown > 0) return;
+  const wide = power > 0 || frenzy > 0;
+  bullets.push({ x: player.x, y: player.y - 28, wide });
+  cooldown = wide ? 3 : 12;
+}
+function endGame() {
+  state = 'over'; stopMusic(); sfx('over');
+  if (score > best) { best = score; localStorage.setItem('skytingRekord', best); }
+}
+function update() {
+  if (state !== 'play') return;
+  if (cooldown > 0) cooldown--;
+  fire();
+
+  if (frenzy > 0) { if (--frenzy === 0) nextBonus = (Math.floor(score / BONUS_STEP) + 1) * BONUS_STEP; }
+  else if (score >= nextBonus) { frenzy = FRENZY_FRAMES; sfx('bonus'); }
+
+  if (!bossSpawned && score >= BOSS_SCORE) {
+    bossSpawned = true; banner = 180; sfx('boss'); startMusic('boss');
+    boss = { x: W / 2, y: -40, hp: 10000, max: 10000, dir: 1, drop: 60 };
+    lives = maxLives = 5;
+  }
+  if (banner > 0) banner--;
+  if (boss) {
+    if (boss.y < 130) boss.y += 1;
+    boss.x += boss.dir * 1.5;
+    if (boss.x < 50 || boss.x > W - 50) boss.dir *= -1;
+    if (--boss.drop <= 0 && boss.y >= 130) { targets.push({ x: boss.x, y: boss.y + 30, r: 18, vy: 3 }); boss.drop = 70; }
+  }
+
+  if (!boss && --spawnTimer <= 0) {
+    const flood = frenzy > 0 || power > 0;
+    targets.push({ x: 22 + Math.random() * (W - 44), y: -18, r: 18, vy: (1 + Math.min(score / 100, 3)) * 1.3 * (flood ? 1.4 : 1) });
+    spawnTimer = flood ? 8 : Math.max(25, 60 - score / 2);
+  }
+  bullets.forEach(b => b.y -= b.wide ? 14 : 8);
+  targets.forEach(t => t.y += t.vy);
+
+  // Streak uten tapte liv: etter 3 minutter kommer en lysblå kraftsirkel
+  if (++streak >= STREAK_FRAMES) { streak = 0; if (!orb && power === 0) orb = { x: 30 + Math.random() * (W - 60), y: -15, r: 14 }; }
+  if (power > 0) power--;
+  if (orb) {
+    orb.y += 1.5;
+    if (Math.abs(orb.x - player.x) < 18 + orb.r && Math.abs(orb.y - (player.y - 4)) < 24 + orb.r) { orb = null; power = POWER_FRAMES; sfx('orb'); }
+    else if (orb.y > H + orb.r) orb = null;
+  }
+
+  bullets.forEach(b => targets.forEach(t => {
+    if (t.dead) return;
+    if (b.wide) {
+      // Brede piler går gjennom og tar alt i bredden
+      if (Math.abs(b.x - t.x) < 14 + t.r && Math.abs(b.y - t.y) < 8 + t.r)       { t.dead = true; score += 20; sfx('pop'); }
+    } else if (!b.dead && Math.hypot(b.x - t.x, b.y - t.y) < t.r + 3) {
+            b.dead = t.dead = true; score += 10; sfx('pop');
+    }
+  }));
+  if (boss) bullets.forEach(b => {
+          if (!b.dead && Math.abs(b.x - boss.x) < 44 + (b.wide ? 12 : 4) && Math.abs(b.y - boss.y) < 28) { b.dead = true; boss.hp -= b.wide ? 50 : 20; sfx('bossHit'); }
+  });
+        if (boss && boss.hp <= 0) { boss = null; score += 1000; sfx('win'); startMusic('calm'); }
+  if (player.inv > 0) player.inv--;
+  targets.forEach(t => {
+    if (!t.dead && Math.abs(t.x - player.x) < 18 + t.r && Math.abs(t.y - (player.y - 4)) < 24 + t.r) {
+      if (frenzy > 0) { t.dead = true; sfx('pop'); }
+      else if (player.inv === 0) { t.dead = true; lives--; player.inv = 180; streak = 0; sfx('hit'); }
+    }
+  });
+  targets.forEach(t => { if (!t.dead && t.y > H) t.dead = true; });
+  bullets = bullets.filter(b => !b.dead && b.y > -10);
+  targets = targets.filter(t => !t.dead);
+  if (lives <= 0) endGame();
+}
+function text(t, x, y, size, color = '#fff', align = 'center') {
+  ctx.fillStyle = color; ctx.font = `bold ${size}px "Segoe UI", Arial, sans-serif`; ctx.textAlign = align; ctx.fillText(t, snap(x), snap(y));
+}
+// Måneoverflate nederst i rektangelet: ujevn kant, kratere og steiner
+const MOON_ROWS = Array.from({ length: W / 8 }, (_, i) => Math.round(48 + 6 * Math.sin(i * 0.5) + 4 * Math.sin(i * 1.3 + 1)));
+const CRATERS = [[50, 38, 34, 9], [160, 30, 48, 12], [270, 40, 36, 9], [350, 28, 30, 8]];
+const ROCKS = [[20, 18], [120, 22], [225, 16], [310, 20], [385, 16]];
+function drawMoon() {
+  MOON_ROWS.forEach((h, i) => {
+    ctx.fillStyle = '#9a9aa6'; ctx.fillRect(i * 8, H - h, 8, h);
+    ctx.fillStyle = '#c4c4ce'; ctx.fillRect(i * 8, H - h, 8, 3);
+  });
+  CRATERS.forEach(([x, y, w, h]) => {
+    ctx.fillStyle = '#6e6e7a'; ctx.fillRect(x, H - y, w, h);
+    ctx.fillStyle = '#4e4e5a'; ctx.fillRect(x + 3, H - y + 3, w - 6, h - 3);
+    ctx.fillStyle = '#c4c4ce'; ctx.fillRect(x, H - y - 2, w, 2);
+  });
+  ctx.fillStyle = '#585864';
+  ROCKS.forEach(([x, y]) => { ctx.fillRect(x, H - y - 8, 8, 4); ctx.fillRect(x - 2, H - y - 4, 12, 4); });
+}
+// Pikselstjerner i bakgrunnen, samme blokkstil og farger som månen
+const STARS = Array.from({ length: 45 }, (_, i) => {
+  const r = n => { const v = Math.sin(i * 12.9898 + n * 78.233) * 43758.5453; return v - Math.floor(v); };
+  return { x: Math.floor(r(1) * (W / 4)) * 4, y: Math.floor(r(2) * ((H - 70) / 4)) * 4, big: r(3) > 0.8, c: ['#ffffff', '#c4c4ce', '#9a9aa6'][Math.floor(r(4) * 3)] };
+});
+function drawStars() {
+  STARS.forEach(s => {
+    ctx.fillStyle = s.c; ctx.fillRect(s.x, s.y, 4, 4);
+    if (s.big) { ctx.fillRect(s.x - 4, s.y, 4, 4); ctx.fillRect(s.x + 4, s.y, 4, 4); ctx.fillRect(s.x, s.y - 4, 4, 4); ctx.fillRect(s.x, s.y + 4, 4, 4); }
+  });
+}
+// Jagerfly i samme pikselstil: spisst nese, cockpit, feide vinger med røde vingespisser og flammende etterbrenner
+const ROCKET = ['....l....', '....w....', '...wbw...', '...wbw...', '..wwbww..', '..wwwww..', '.gwwwwwg.', 'gggwwwggg', 'grgdwdgrg', 'rr.dwd.rr'];
+const ROCKET_COLORS = { l: '#a9bbff', w: '#3b4777', g: '#262d4d', d: '#11152b', b: '#00e5ff', r: '#00e5ff' };
+// Små meteorer i samme pikselstil
+const METEOR = ['..mmm..', '.mlmmm.', 'mmmmdmm', 'mdmmmmm', 'mmmmmdm', '.mmdmm.', '..mmm..'];
+const METEOR_COLORS = { m: '#8a8a94', d: '#52525c', l: '#b8b8c2' };
+function drawMeteor(x, y) {
+  METEOR.forEach((row, r) => [...row].forEach((c, i) => {
+    if (c === '.') return;
+    ctx.fillStyle = METEOR_COLORS[c]; ctx.fillRect(x + i * 5, y + r * 5, 5, 5);
+  }));
+}
+const BOSS = ['..d..s..d..', '.dd.sss.dd.', 'dddsssssddd', 'dsrsssssrsd', 'dddsssssddd', '.dd.sss.dd.', '..d..s..d..'];
+const BOSS_COLORS = { d: '#52525c', s: '#8a8a94', r: '#ff5c5c' };
+function drawBoss() {
+  const bx = ix(boss), by = iy(boss);
+  BOSS.forEach((row, r) => [...row].forEach((c, i) => {
+    if (c === '.') return;
+    ctx.fillStyle = BOSS_COLORS[c]; ctx.fillRect(bx - 44 + i * 8, by - 28 + r * 8, 8, 8);
+  }));
+  ctx.fillStyle = '#52525c'; ctx.fillRect(40, 76, W - 80, 6);
+  ctx.fillStyle = '#ff5c5c'; ctx.fillRect(40, 76, (W - 80) * Math.max(boss.hp, 0) / boss.max, 6);
+}
+const HEART = ['.##.##.', '#######', '#######', '.#####.', '..###..', '...#...'];
+function drawHeart(x, y) {
+  HEART.forEach((row, r) => [...row].forEach((c, i) => {
+    if (c === '.') return;
+    ctx.fillStyle = r === 1 && i === 1 ? '#ffb3b3' : '#ff3b3b'; ctx.fillRect(x + i * 4, y + r * 4, 4, 4);
+  }));
+}
+function drawRocket(x, y) {
+  ctx.save(); ctx.shadowColor = '#00e5ff'; ctx.shadowBlur = 8;
+  ROCKET.forEach((row, r) => [...row].forEach((c, i) => {
+    if (c === '.') return;
+    ctx.fillStyle = ROCKET_COLORS[c]; ctx.fillRect(x + i * 4, y + r * 4, 4, 4);
+  }));
+  ctx.restore();
+  // Blinkende navigasjonslys på vingespissene
+  ctx.fillStyle = Math.floor(Date.now() / 300) % 2 ? '#ff3b3b' : '#ffffff';
+  ctx.fillRect(x, y + 36, 4, 4); ctx.fillRect(x + 32, y + 36, 4, 4);
+  // Etterbrenner som flimrer
+  const f = Math.floor(Date.now() / 50) % 3, len = 8 + f * 4;
+  ctx.save(); ctx.shadowColor = '#ff9d2e'; ctx.shadowBlur = 12;
+  ctx.fillStyle = '#ff7a1a'; ctx.fillRect(x + 12, y + 40, 12, len);
+  ctx.fillStyle = '#ffd23f'; ctx.fillRect(x + 16, y + 40, 4, len + 4 - f * 2);
+  ctx.restore();
+}
+// Hale av glør bak jagerflyet
+const trail = [];
+function updateTrail(dt) {
+  if (state === 'play' && player) trail.push({ x: player.x + (Math.random() - 0.5) * 8, y: player.y + 14, a: 1 });
+  trail.forEach(p => { p.y += dt * 0.28; p.a -= dt / 350; });
+  while (trail.length && trail[0].a <= 0) trail.shift();
+}
+function drawTrail() {
+  trail.forEach(p => {
+    ctx.globalAlpha = p.a * 0.7; ctx.fillStyle = p.a > 0.55 ? '#ffd23f' : p.a > 0.3 ? '#ff7a1a' : '#4cc9f0';
+    ctx.fillRect(snap(p.x) - 2, snap(p.y), 4, 4);
+  });
+  ctx.globalAlpha = 1;
+}
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+  const sky = ctx.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, '#02030a'); sky.addColorStop(1, '#13306e');
+  ctx.fillStyle = sky; ctx.fillRect(0, 0, W, H);
+  drawStars();
+  drawMoon();
+  targets.forEach(t => drawMeteor(ix(t) - 17.5, iy(t) - 17.5));
+  if (boss) drawBoss();
+  if (banner > 0 && banner % 30 < 22) text('BOSS FIGHT', W / 2, 230, 44, '#ff5c5c');
+  if (orb) {
+    const g = 0.6 + 0.4 * Math.sin(Date.now() / 150);
+    ctx.save(); ctx.shadowColor = '#7fdbff'; ctx.shadowBlur = 12 + 14 * g;
+    ctx.fillStyle = '#7fdbff'; ctx.beginPath(); ctx.arc(ix(orb), iy(orb), orb.r, 0, 7); ctx.fill();
+    ctx.fillStyle = '#e6faff'; ctx.beginPath(); ctx.arc(ix(orb), iy(orb), orb.r / 2, 0, 7); ctx.fill();
+    ctx.restore();
+  }
+  bullets.forEach(b => {
+    const bx = ix(b), by = iy(b);
+    if (b.wide) {
+      ctx.save(); ctx.shadowColor = '#7fdbff'; ctx.shadowBlur = 10;
+      ctx.fillStyle = '#7fdbff'; ctx.fillRect(bx - 12, by - 10, 24, 20);
+      ctx.fillStyle = '#e6faff'; ctx.fillRect(bx - 4, by - 10, 8, 20);
+      ctx.restore();
+    } else { ctx.fillStyle = '#ffd23f'; ctx.fillRect(bx - 4, by - 6, 8, 12); }
+  });
+  if (!player) drawRocket(W / 2 - 18, H - 58);
+  else { drawTrail(); if (Math.floor(player.inv / 8) % 2 === 0) drawRocket(snap(player.x) - 18, player.y - 28); }
+  if (state === 'title') {
+    text('AstroFury', W / 2, 210, 44, '#ffd700');
+    text('Trykk mellomrom eller klikk for å starte', W / 2, 240, 16, '#ffd23f');
+    text('Rekord: ' + best, W / 2, 275, 18);
+    return;
+  }
+  text('Poeng: ' + score, 10, 24, 18, '#fff', 'left');
+  for (let i = 0; i < Math.max(lives, 0); i++) drawHeart(W / 2 - (maxLives * 34 - 6) / 2 + i * 34, 10);
+  if (power > 0) text('Kraft: ' + Math.ceil(power / 60) + ' s', W / 2, 46, 16, '#7fdbff');
+  if (frenzy > 0) text('BONUS: ' + Math.ceil(frenzy / 60) + ' s', W / 2, 68, 16, '#7fdbff');
+  text('Rekord: ' + Math.max(best, score), W - 10, 24, 18, '#ffd23f', 'right');
+  if (state === 'over') {
+    ctx.fillStyle = 'rgba(0,0,0,0.6)'; ctx.fillRect(0, 180, W, 130);
+    text('Game over', W / 2, 220, 32, '#ff5c5c');
+    text(score >= best && score > 0 ? `Ny rekord: ${score}!` : `Poeng: ${score}`, W / 2, 255, 20);
+    text('Trykk for å spille igjen', W / 2, 290, 16, '#ffd23f');
+  }
+}
+// Fast logikk på 60 steg/s (samme spillhastighet overalt), tegning hver skjermramme (120+ fps på 120 Hz-skjerm) med interpolasjon
+const STEP = 1000 / 60;
+let lastT = performance.now(), acc = 0;
+function snapshot() {
+  const keep = e => { e.px = e.x; e.py = e.y; };
+  if (player) keep(player);
+  if (boss) keep(boss);
+  if (orb) keep(orb);
+  bullets.forEach(keep); targets.forEach(keep);
+}
+// Skipet flyttes hver skjermramme (ikke i 60 Hz-steget) og tegnes på sann posisjon. Tastene gir glidende fart: myk akselerasjon og utglidning
+const SHIP_SPEED = 650; // toppfart i piksler per sekund
+const ACCEL_TAU = 150, GLIDE_TAU = 350; // ms: lavere = raskere respons / kortere glid
+let shipVx = 0, mouseTarget = null;
+const MOUSE_TAU = 130; // ms: hvor myk skipet glir etter musa
+function clampShip() {
+  const lo = player.w / 2, hi = W - player.w / 2;
+  if (player.x < lo || player.x > hi) { player.x = Math.max(lo, Math.min(hi, player.x)); shipVx = 0; }
+}
+function moveShip(dt) {
+  if (state !== 'play' || !player) { shipVx = 0; mouseTarget = null; return; }
+  const dir = ((keys.arrowright || keys.d) ? 1 : 0) - ((keys.arrowleft || keys.a) ? 1 : 0);
+  if (dir) mouseTarget = null;
+  if (mouseTarget !== null) {
+    player.x += (mouseTarget - player.x) * (1 - Math.exp(-dt / MOUSE_TAU)); shipVx = 0; clampShip();
+    return;
+  }
+  const tau = dir ? ACCEL_TAU : GLIDE_TAU;
+  shipVx += (dir * SHIP_SPEED - shipVx) * (1 - Math.exp(-dt / tau));
+  if (Math.abs(shipVx) < 1) shipVx = 0;
+  player.x += shipVx * dt / 1000; clampShip();
+}
+function loop(now) {
+  const dt = Math.min(now - lastT, 100);
+  acc += dt; lastT = now;
+  moveShip(dt); updateTrail(dt);
+  while (acc >= STEP) { snapshot(); update(); acc -= STEP; }
+  alpha = acc / STEP;
+  draw();
+  requestAnimationFrame(loop);
+}
+
+document.addEventListener('keydown', e => {
+  keys[e.key.toLowerCase()] = true;
+  if (e.key === ' ') { shoot(); e.preventDefault(); }
+  if (e.key.toLowerCase() === 'm') { muted = !muted; initAudio(); if (muted && 'speechSynthesis' in window) speechSynthesis.cancel(); }
+  if (e.key.startsWith('Arrow')) e.preventDefault();
+});
+document.addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+window.addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+// Musa gir et mål som skipet glir mykt mot, målt innenfor selve tegneflaten
+function steerTo(e) {
+  const r = cv.getBoundingClientRect();
+  mouseTarget = (e.clientX - r.left - cv.clientLeft) * W / cv.clientWidth;
+  mouseTarget = Math.max(player.w / 2, Math.min(W - player.w / 2, mouseTarget));
+}
+cv.addEventListener('pointermove', e => {
+  if (state !== 'play') return;
+  steerTo(e);
+});
+if ('onpointerrawupdate' in window) cv.addEventListener('pointerrawupdate', e => { if (state === 'play') steerTo(e); });
+cv.addEventListener('pointerdown', e => {
+  cv.setPointerCapture(e.pointerId);
+  if (state === 'play') steerTo(e);
+  shoot();
+});
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
+
